@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets — never commit API keys
+key*
+*token*
+*.key
+.env
+.env.*
+secrets*
+.claude/settings.local.json
+
+# Local databases and vector indexes (may contain article text)
+data/*.db
+data/*.db-*
+data/*.sqlite
+data/*.sqlite3
+data/vectors/
+data/vectors_*/
+data/model_cache/
+data/*/model_cache/
+
+# Generated evaluation artifacts (verification records stay tracked)
+results/eval*.json
+results/answers*.json
+results/*_probe.json
+results/corpus_report.json
+results/missing_labels.jsonl
+
+# Archives and local tooling
+*.zip
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

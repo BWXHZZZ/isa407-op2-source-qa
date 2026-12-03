@@ -1,0 +1,46 @@
+{
+  "date": "2026-11-30",
+  "scope": "Full corpus migration and vector rebuild on an isolated copy; human review remains pending",
+  "corpus": {
+    "articles": 40770,
+    "chunks": 225544,
+    "fts_rows": 225544,
+    "fts_rowid_mappings": 225544,
+    "labels": 54679,
+    "sdg_unavailable": 38,
+    "orphan_chunks": 0,
+    "orphan_fts": 0,
+    "missing_fts_mappings": 0,
+    "integrity_check": "ok",
+    "changed_titles_vs_original": 0,
+    "changed_summaries_vs_original": 0,
+    "changed_sdg_states_vs_original": 0,
+    "repeat_ingest": {"updated": 0, "already_imported": 40770, "parse_errors": 0}
+  },
+  "vectors": {
+    "articles": 40770,
+    "dimension": 384,
+    "unique_ids": 40770,
+    "ids_match_database": true,
+    "finite": true,
+    "max_absolute_difference_vs_original": 0.0,
+    "embedding_seconds": 799.95,
+    "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+  },
+  "development_diagnostic_only": {
+    "questions": 30,
+    "recall_at_5": {"lexical": 0.5555555555555556, "dense": 0.16666666666666666, "hybrid": 0.4722222222222222},
+    "mrr": {"lexical": 0.35185185185185186, "dense": 0.08518518518518518, "hybrid": 0.32407407407407407}
+  },
+  "live_deepseek_smoke_checks": {
+    "lexical_fixed": "answered with expected citation and model_supported check",
+    "lexical_agent": "answered with expected citation and model_supported check",
+    "lexical_unanswerable_agent": "abstained with no citations",
+    "hybrid_fixed_rebuilt_index": "answered with expected citation and model_supported check"
+  },
+  "pending_human_work": [
+    "Review all 38 missing-label suggestions against full articles and images",
+    "Create and freeze a new independent held-out question set",
+    "Score answer correctness and citation support with human reviewers"
+  ]
+}
