@@ -97,3 +97,4 @@ python -m tools.eval_retrieval --db data/corpus.db --questions data/test_locked.
 ```
 
 注意：test_locked.jsonl 的 30 题已被开发使用，指标是诊断值，不是留出集分数。
+模型缓存：设置环境变量 HF_ENDPOINT=https://hf-mirror.com 后首次构建会自动下载 BAAI/bge-small-zh-v1.5（约 91 MB）；也可把已有缓存放到 data/vectors/model_cache。
