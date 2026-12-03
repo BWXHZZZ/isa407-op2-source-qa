@@ -41,3 +41,9 @@ results/missing_labels.jsonl
 Thumbs.db
 .idea/
 .vscode/
+data/corpus.db
+data/chunk_vectors/
+data/window_vectors/
+.pydeps/
+_logs/
+*.pyc

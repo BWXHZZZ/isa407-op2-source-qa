@@ -94,6 +94,10 @@ def initialize(con: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS fts_rowids (
           chunk_id TEXT PRIMARY KEY, fts_rowid INTEGER UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS corpus_version (
+          id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO corpus_version VALUES (1, 0);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
           title, text, article_id UNINDEXED, chunk_id UNINDEXED,
           tokenize='trigram'
@@ -110,8 +114,11 @@ def initialize(con: sqlite3.Connection) -> None:
 
 
 def repair_metadata(con: sqlite3.Connection, raw_root: Path) -> dict:
-    rows = con.execute("SELECT id,relpath,title FROM articles WHERE url='' OR date='' ").fetchall()
+    initialize(con)
+    con.commit()
+    rows = con.execute("SELECT id,relpath,title,url,date FROM articles WHERE url='' OR date='' ").fetchall()
     fixed_urls = fixed_dates = 0
+    changed = False
     for row in rows:
         meta, _ = read_markdown(raw_root / row["relpath"])
         url = str(meta.get("url") or "").strip()
@@ -127,27 +134,51 @@ def repair_metadata(con: sqlite3.Connection, raw_root: Path) -> dict:
             con.execute("""UPDATE chunk_fts SET title=? WHERE rowid IN (
                         SELECT m.fts_rowid FROM fts_rowids m JOIN chunks c ON c.id=m.chunk_id
                         WHERE c.article_id=?)""", (title, row["id"]))
+        changed |= bool((title and title != row["title"]) or (url and url != row["url"])
+                        or (date and date != row["date"]))
         fixed_urls += bool(url)
         fixed_dates += bool(date)
+    if changed:
+        con.execute("UPDATE corpus_version SET revision=revision+1 WHERE id=1")
     con.commit()
     return {"examined": len(rows), "recovered_urls": fixed_urls, "recovered_dates": fixed_dates}
 
 
-def ingest(raw_root: Path, sdg_root: Path, db_path: Path, limit: int | None = None) -> dict:
+def _delete_article(con: sqlite3.Connection, article_id: str) -> None:
+    con.execute("""DELETE FROM chunk_fts WHERE rowid IN (
+                SELECT m.fts_rowid FROM fts_rowids m JOIN chunks c ON c.id=m.chunk_id
+                WHERE c.article_id=?)""", (article_id,))
+    con.execute("DELETE FROM fts_rowids WHERE chunk_id IN (SELECT id FROM chunks WHERE article_id=?)",
+                (article_id,))
+    con.execute("DELETE FROM chunks WHERE article_id=?", (article_id,))
+    con.execute("DELETE FROM labels WHERE article_id=?", (article_id,))
+    con.execute("DELETE FROM articles WHERE id=?", (article_id,))
+
+
+def ingest(raw_root: Path, sdg_root: Path, db_path: Path, limit: int | None = None,
+           prune_missing: bool = False) -> dict:
+    if not raw_root.is_dir():
+        raise ValueError(f"Article directory does not exist: {raw_root}")
+    if prune_missing and limit is not None:
+        raise ValueError("Cannot prune missing articles during a limited ingestion")
+    files = sorted(raw_root.rglob("*.md"))
+    if not files:
+        raise ValueError(f"Article directory contains no Markdown files: {raw_root}")
+    if limit is not None:
+        files = files[:limit]
     con = connect(db_path)
     initialize(con)
     con.commit()
     con.execute("PRAGMA synchronous=NORMAL")
-    files = sorted(raw_root.rglob("*.md"))
-    if limit:
-        files = files[:limit]
     counts = {"articles": 0, "updated": 0, "chunks": 0, "already_imported": 0, "sdg_available": 0,
               "sdg_empty": 0, "sdg_unavailable": 0, "missing_url": 0,
-              "empty_body": 0, "parse_errors": 0}
+              "empty_body": 0, "parse_errors": 0, "missing_source_files": 0, "deleted": 0}
+    seen_ids: set[str] = set()
     for path in files:
         rel = path.relative_to(raw_root)
         try:
             article_id = hashlib.sha256(str(rel).encode("utf-8")).hexdigest()[:16]
+            seen_ids.add(article_id)
             source_sha = hashlib.sha256(path.read_bytes()).hexdigest()
             derived = sdg_root / rel
             derived_sha = hashlib.sha256(derived.read_bytes()).hexdigest() if derived.exists() else None
@@ -177,14 +208,7 @@ def ingest(raw_root: Path, sdg_root: Path, db_path: Path, limit: int | None = No
                 counts["missing_url"] += 1
             con.execute("SAVEPOINT article")
             if existing:
-                con.execute("""DELETE FROM chunk_fts WHERE rowid IN (
-                            SELECT m.fts_rowid FROM fts_rowids m JOIN chunks c ON c.id=m.chunk_id
-                            WHERE c.article_id=?)""", (article_id,))
-                con.execute("DELETE FROM fts_rowids WHERE chunk_id IN (SELECT id FROM chunks WHERE article_id=?)",
-                            (article_id,))
-                con.execute("DELETE FROM chunks WHERE article_id=?", (article_id,))
-                con.execute("DELETE FROM labels WHERE article_id=?", (article_id,))
-                con.execute("DELETE FROM articles WHERE id=?", (article_id,))
+                _delete_article(con, article_id)
             con.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (article_id, str(rel), title, str(meta.get("account") or ""),
                          date, url, str(derived_meta.get("summary") or ""), state,
@@ -223,6 +247,22 @@ def ingest(raw_root: Path, sdg_root: Path, db_path: Path, limit: int | None = No
         if counts["articles"] and counts["articles"] % 500 == 0:
             con.commit()
             print(f"Imported {counts['articles']}/{len(files)}", flush=True)
+    if limit is None:
+        missing = [row[0] for row in con.execute("SELECT id FROM articles") if row[0] not in seen_ids]
+        counts["missing_source_files"] = len(missing)
+        if prune_missing:
+            for article_id in missing:
+                con.execute("SAVEPOINT article")
+                try:
+                    _delete_article(con, article_id)
+                    con.execute("RELEASE SAVEPOINT article")
+                    counts["deleted"] += 1
+                except sqlite3.Error:
+                    con.execute("ROLLBACK TO SAVEPOINT article")
+                    con.execute("RELEASE SAVEPOINT article")
+                    raise
+    if counts["articles"] or counts["deleted"]:
+        con.execute("UPDATE corpus_version SET revision=revision+1 WHERE id=1")
     con.commit()
     con.close()
     return counts

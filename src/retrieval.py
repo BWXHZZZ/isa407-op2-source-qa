@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import json
 import math
-import os
+import hashlib
 import re
 import sqlite3
-import time
-from pathlib import Path
+from datetime import date
 
-import numpy as np
-
-from .corpus import connect
+from .vector_index import DenseIndex, build_vectors
 
 
 def terms(query: str) -> list[str]:
@@ -26,7 +22,7 @@ def terms(query: str) -> list[str]:
 
 
 POST_FILTER_MAX_CANDIDATES = 2000
-FILTERED_SCAN_MAX_FRACTION = 0.25
+YEAR = re.compile(r"(?<!\d)20\d{2}(?!\d)")
 
 
 def lexical(con: sqlite3.Connection, query: str, limit: int = 30,
@@ -77,82 +73,79 @@ def lexical_articles(con: sqlite3.Connection, query: str, limit: int,
     return articles
 
 
-def build_vectors(db_path: Path, out: Path, model_name: str, limit: int | None = None) -> dict:
-    from fastembed import TextEmbedding
-
-    con = connect(db_path)
-    query = "SELECT id,title,summary FROM articles ORDER BY id"
-    if limit:
-        query += f" LIMIT {int(limit)}"
-    rows = con.execute(query).fetchall()
-    ids = [row["id"] for row in rows]
-    texts = []
-    for row in rows:
-        excerpt = con.execute("SELECT text FROM chunks WHERE article_id=? ORDER BY ordinal LIMIT 1",
-                              (row["id"],)).fetchone()
-        texts.append((row["title"] + "。" + (row["summary"] or (excerpt[0] if excerpt else "")))[:900])
-    cache = Path(os.environ.get("ISA407_MODEL_CACHE", str(out / "model_cache")))
-    model = TextEmbedding(model_name=model_name, cache_dir=str(cache),
-                          local_files_only=False)
-    started = time.perf_counter()
-    vectors = np.asarray(list(model.embed(texts, batch_size=64)), dtype=np.float32)
-    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    vectors /= np.maximum(norms, 1e-8)
-    out.mkdir(parents=True, exist_ok=True)
-    np.save(out / "vectors.npy", vectors)
-    (out / "ids.json").write_text(json.dumps(ids), encoding="utf-8")
-    manifest = {"model": model_name, "articles": len(ids), "dimension": vectors.shape[1],
-                "embedding_seconds": round(time.perf_counter() - started, 2),
-                "unit": "article", "text": "title plus summary or first passage, truncated to 900 characters"}
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    con.close()
-    return manifest
+def _query_year(query: str) -> str | None:
+    years = set(YEAR.findall(query))
+    return next(iter(years)) if len(years) == 1 else None
 
 
-class DenseIndex:
-    def __init__(self, folder: Path):
-        from fastembed import TextEmbedding
+def _matches_year(con: sqlite3.Connection, hit: dict, year: str) -> bool:
+    title_years = set(YEAR.findall(hit["title"] or ""))
+    if title_years and year not in title_years:
+        return False
+    if year in title_years or (hit["date"] or "").startswith(year):
+        return True
+    return con.execute("""SELECT 1 FROM chunks WHERE article_id=? AND instr(text, ?) > 0
+                          LIMIT 1""", (hit["article_id"], year)).fetchone() is not None
 
-        self.manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        self.ids = json.loads((folder / "ids.json").read_text(encoding="utf-8"))
-        self.vectors = np.load(folder / "vectors.npy", mmap_mode="r")
-        if len(self.ids) != len(self.vectors):
-            raise ValueError("Vector index IDs and matrix rows differ")
-        self.id_to_index = {article_id: i for i, article_id in enumerate(self.ids)}
-        cache = Path(os.environ.get("ISA407_MODEL_CACHE", str(folder / "model_cache")))
-        self.model = TextEmbedding(model_name=self.manifest["model"],
-                                   cache_dir=str(cache), local_files_only=True)
 
-    def search(self, query: str, limit: int = 50, allowed: set[str] | None = None) -> list[tuple[str, float]]:
-        if limit <= 0 or not self.ids or allowed is not None and not allowed:
-            return []
-        vector = next(iter(self.model.query_embed(query))).astype(np.float32)
-        vector /= max(np.linalg.norm(vector), 1e-8)
-        if allowed is None:
-            indices = np.arange(len(self.ids))
-            scores = self.vectors @ vector
-        else:
-            indices = np.fromiter((self.id_to_index[item] for item in allowed
-                                   if item in self.id_to_index), dtype=np.intp)
-            if len(indices) == 0:
-                return []
-            if len(indices) < FILTERED_SCAN_MAX_FRACTION * len(self.ids):
-                indices.sort()
-                scores = np.empty(len(indices), dtype=np.float32)
-                for start in range(0, len(indices), 8192):
-                    stop = min(start + 8192, len(indices))
-                    scores[start:stop] = self.vectors[indices[start:stop]] @ vector
+def _copy_signature(con: sqlite3.Connection, article_id: str, title: str) -> str | None:
+    body = "\n".join(row[0] for row in con.execute(
+        "SELECT text FROM chunks WHERE article_id=? ORDER BY ordinal", (article_id,)))
+    lines = body.splitlines()
+    if (len(lines) >= 3 and lines[0].strip() == title.strip()
+            and "·" in lines[1] and re.search(r"20\d{2}-\d{2}-\d{2}", lines[1])):
+        lines = lines[2:]
+    normalized = re.sub(r"\s+", "", "".join(lines))
+    if len(normalized) < 200:
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _near_publication(left: str | None, right: str | None) -> bool:
+    try:
+        return abs((date.fromisoformat(left) - date.fromisoformat(right)).days) <= 7
+    except (TypeError, ValueError):
+        return False
+
+
+def _curated_lexical_articles(con: sqlite3.Connection, query: str, top_k: int,
+                              label: str | None) -> list[dict]:
+    year = _query_year(query)
+    pool_size = max(top_k + min(50, top_k), 100 if year else 50)
+    candidates = lexical_articles(con, query, pool_size, label)
+    if year:
+        candidates = [hit for hit in candidates if _matches_year(con, hit, year)]
+    collisions: dict[str, int] = {}
+    signatures: dict[str, str | None] = {}
+    selected: list[dict] = []
+    for hit in candidates:
+        key = (hit["title"] or "").strip()
+        prior = collisions.get(key)
+        if prior is not None:
+            if hit["article_id"] not in signatures:
+                signatures[hit["article_id"]] = _copy_signature(
+                    con, hit["article_id"], hit["title"] or "")
+            signature = signatures[hit["article_id"]]
+            for index in range(prior, len(selected)):
+                other = selected[index]
+                if (other["title"] or "").strip() != key or not _near_publication(
+                        other["date"], hit["date"]):
+                    continue
+                if other["article_id"] not in signatures:
+                    signatures[other["article_id"]] = _copy_signature(
+                        con, other["article_id"], other["title"] or "")
+                other_signature = signatures[other["article_id"]]
+                if signature is not None and signature == other_signature:
+                    other.setdefault("alternate_sources", []).append(
+                        {"article_id": hit["article_id"], "date": hit["date"],
+                         "url": hit["url"]})
+                    break
             else:
-                scores = self.vectors @ vector
-                permitted = np.zeros(len(self.ids), dtype=bool)
-                permitted[indices] = True
-                scores[~permitted] = -math.inf
-                indices = np.arange(len(self.ids))
-        count = min(limit, len(scores))
-        top = np.argpartition(scores, -count)[-count:]
-        top = top[np.argsort(scores[top])[::-1]]
-        return [(self.ids[int(indices[i])], float(scores[i])) for i in top
-                if math.isfinite(scores[i])]
+                selected.append(hit)
+        else:
+            collisions[key] = len(selected)
+            selected.append(hit)
+    return selected[:top_k]
 
 
 def _search_core(con: sqlite3.Connection, query: str, mode: str, top_k: int,
@@ -161,6 +154,8 @@ def _search_core(con: sqlite3.Connection, query: str, mode: str, top_k: int,
         raise ValueError(f"Unknown mode: {mode}")
     if mode != "lexical" and dense is None:
         raise ValueError("Dense or hybrid search requires --vectors")
+    if dense is not None and mode != "lexical" and hasattr(dense, "validate_corpus"):
+        dense.validate_corpus(con)
     allowed = None
     if label:
         allowed = {row[0] for row in con.execute("SELECT article_id FROM labels WHERE code=?", (label,))}
@@ -169,26 +164,63 @@ def _search_core(con: sqlite3.Connection, query: str, mode: str, top_k: int,
     candidate_count = top_k if mode == "lexical" else max(80, top_k)
     lexical_hits = []
     if mode == "lexical":
-        lexical_hits = lexical_articles(con, query, top_k, label)
+        lexical_hits = _curated_lexical_articles(con, query, top_k, label)
     elif mode == "hybrid":
         lexical_hits = lexical(con, query, candidate_count, label)
         if len({hit["article_id"] for hit in lexical_hits}) < top_k:
             lexical_hits = lexical_articles(con, query, top_k, label)
-    dense_hits = dense.search(query, candidate_count, allowed) if dense and mode != "lexical" else []
+    dense_hits = []
+    if dense and mode != "lexical":
+        if getattr(dense, "unit", "article") in {"chunk", "window"}:
+            probe = min(len(dense.ids), max(100, candidate_count * 4))
+            while True:
+                passage_hits = dense.search(query, probe, allowed)
+                seen_articles = {item_id.split(":", 1)[0] for item_id, _ in passage_hits}
+                if len(seen_articles) >= candidate_count or probe >= min(len(dense.ids), 4000):
+                    break
+                probe = min(len(dense.ids), 4000, probe * 2)
+            dense_hits = passage_hits
+        else:
+            dense_hits = dense.search(query, candidate_count, allowed)
     if mode == "lexical":
         return lexical_hits[:top_k]
-    dense_ids = [item[0] for item in dense_hits]
-    dense_passages = lexical(con, query, max(100, top_k), label, dense_ids)
-    best_by_article: dict[str, dict] = {}
-    for hit in dense_passages:
-        best_by_article.setdefault(hit["article_id"], hit)
-    for article_id, score in dense_hits:
-        if article_id not in best_by_article:
+    if dense and getattr(dense, "unit", "article") in {"chunk", "window"}:
+        best_by_article: dict[str, dict] = {}
+        for item_id, score in dense_hits:
+            if dense.unit == "window":
+                chunk_id, start, end = dense.window_metadata[dense.id_to_index[item_id]]
+            else:
+                chunk_id, start, end = item_id, None, None
+            article_id = chunk_id.split(":", 1)[0]
+            if article_id in best_by_article:
+                continue
             row = con.execute("""SELECT c.id chunk_id,a.id article_id,a.title,a.date,a.url,c.text
-                                 FROM articles a JOIN chunks c ON c.article_id=a.id
-                                 WHERE a.id=? AND a.url<>'' ORDER BY c.ordinal LIMIT 1""", (article_id,)).fetchone()
+                                 FROM chunks c JOIN articles a ON a.id=c.article_id
+                                 WHERE c.id=? AND a.url<>''""", (chunk_id,)).fetchone()
             if row:
-                best_by_article[article_id] = dict(row)
+                hit = dict(row, score=score)
+                if dense.unit == "window":
+                    hit["text"] = hit["text"][start:end]
+                    hit["window_id"] = item_id
+                best_by_article[article_id] = hit
+            if len(best_by_article) >= candidate_count:
+                break
+        if mode == "dense":
+            return list(best_by_article.values())[:top_k]
+        dense_hits = [(article_id, hit["score"]) for article_id, hit in best_by_article.items()]
+    else:
+        dense_ids = [item[0] for item in dense_hits]
+        dense_passages = lexical(con, query, max(100, top_k), label, dense_ids)
+        best_by_article: dict[str, dict] = {}
+        for hit in dense_passages:
+            best_by_article.setdefault(hit["article_id"], hit)
+        for article_id, score in dense_hits:
+            if article_id not in best_by_article:
+                row = con.execute("""SELECT c.id chunk_id,a.id article_id,a.title,a.date,a.url,c.text
+                                     FROM articles a JOIN chunks c ON c.article_id=a.id
+                                     WHERE a.id=? AND a.url<>'' ORDER BY c.ordinal LIMIT 1""", (article_id,)).fetchone()
+                if row:
+                    best_by_article[article_id] = dict(row)
     if mode == "dense":
         return [dict(best_by_article[a], score=s) for a, s in dense_hits if a in best_by_article][:top_k]
     rank: dict[str, float] = {}

@@ -68,3 +68,32 @@ generated suggestions remain pending review; they are not silently regenerated.
 See `data/evaluation_protocol.md` and `data/review_template.jsonl` for the human
 review process. The current 30-question file was used for development diagnosis
 and must not be reported as an independent held-out test.
+
+
+## bge-small-zh-v1.5 分支说明（2026-12-03）
+
+本分支把稠密检索模型从 multilingual MiniLM（384 维）换成 BAAI/bge-small-zh-v1.5（512 维），并补充独立 CLI、精确扫描索引与可复现评测。
+
+- 新增 src/vector_index.py：索引构建、语料指纹校验、DenseIndex；
+- src/retrieval.py 更新为年份约束 + 同题同文去重版本（DenseIndex/build_vectors 仍从 retrieval 导出，原 cli.py 无需改动）；
+- 新增 vector_cli.py：最小检索入口；
+- 新增 tools/eval_retrieval.py：article/chunk/window x lexical/dense/hybrid 单变量评测，重复感知口径；
+- results/ 内含 18 道可答题的评测报告与逐题明细。
+
+索引规模（bge，512 维）：article 40,770；chunk 225,544；window 288,864。
+
+数据文件（corpus.db 1.36 GB 与三份索引约 3.3 GB）超过 GitHub 单文件限制，不在仓库中。重建方式：
+
+```powershell
+python -m vector_cli build --db data/corpus.db --out data/vectors --unit article
+python -m vector_cli build --db data/corpus.db --out data/chunk_vectors --unit chunk --backend usearch
+python -m vector_cli build --db data/corpus.db --out data/window_vectors --unit window --backend usearch --reuse-chunks data/chunk_vectors
+```
+
+评测：
+
+```powershell
+python -m tools.eval_retrieval --db data/corpus.db --questions data/test_locked.jsonl --indexes article,chunk,window --ks 5,10,20,100
+```
+
+注意：test_locked.jsonl 的 30 题已被开发使用，指标是诊断值，不是留出集分数。
