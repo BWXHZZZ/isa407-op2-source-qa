@@ -15,7 +15,7 @@ outside the deliverable directory. Delete it after use. Never commit or package 
 ```powershell
 python -m src.cli ingest --articles "PATH_TO_RAW_ARTICLES" --sdg "PATH_TO_MARKDOWN_SDG" --db data/corpus.db
 python -m src.cli search --db data/corpus.db --query "西浦2026年硕士开放日什么时候举行？" --mode lexical
-python -m src.cli build-vectors --db data/corpus.db --out data/vectors --model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+python -m src.cli build-vectors --db data/corpus.db --out data/vectors --unit article
 python -m src.cli ask --db data/corpus.db --vectors data/vectors --query "西浦2026年硕士开放日什么时候举行？" --mode hybrid
 python -m src.cli evaluate --db data/corpus.db --questions data/test_locked.jsonl --mode hybrid --out results/eval.json
 python -m src.cli evaluate-answers --db data/corpus.db --vectors data/vectors --questions data/test_locked.jsonl --mode hybrid --out results/answers.json
@@ -28,8 +28,10 @@ python -m src.cli validate-split --dev data/dev.jsonl --test "PATH_TO_NEW_HELD_O
 python -m src.web --db data/corpus.db --vectors data/vectors --port 8074
 ```
 
-The default dense model is multilingual. Report English-query performance
-separately from Chinese. The `ask` command sends the question and retrieved
+The default dense model is BAAI/bge-small-zh-v1.5 (512-d, Chinese-focused).
+Set HF_ENDPOINT=https://hf-mirror.com if huggingface.co is unreachable; the cache
+goes to ISA407_MODEL_CACHE. Report English-query performance separately, or pass a
+multilingual model to --model. The `ask` command sends the question and retrieved
 article excerpts to DeepSeek. A cited answer also triggers a second model call
 to screen citation support; this increases API cost and does not replace human
 review of factual accuracy or source support.

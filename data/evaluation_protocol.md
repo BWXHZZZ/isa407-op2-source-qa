@@ -23,5 +23,9 @@ review or user study result has been fabricated here.
    measure. User questionnaire responses must be collected from real participants.
 
 After any article or SDG file changes, rerun `ingest`, rebuild vectors, and rerun
-evaluations. The dense index embeds article title plus summary or first passage;
-it is not updated automatically by ingestion.
+evaluations. The article index embeds title plus summary or first passage with
+BAAI/bge-small-zh-v1.5 (512-d); the optional chunk and window indexes embed title
+plus passage and token-bounded windows. None of them is updated automatically by
+ingestion. When same-story duplicates are merged during retrieval, report
+duplicate-aware recall (an alternate source ID counts as a hit) and state which
+convention was used.

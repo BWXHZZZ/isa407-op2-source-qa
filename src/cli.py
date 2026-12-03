@@ -16,6 +16,9 @@ from .retrieval import DenseIndex, build_vectors, search
 from .review import validate_reviews, validate_split
 
 
+DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="ISA 407 source-grounded Q&A")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -27,8 +30,11 @@ def main() -> None:
     vec = commands.add_parser("build-vectors")
     vec.add_argument("--db", type=Path, required=True)
     vec.add_argument("--out", type=Path, required=True)
-    vec.add_argument("--model", default="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+    vec.add_argument("--model", default=DEFAULT_MODEL)
     vec.add_argument("--limit", type=int)
+    vec.add_argument("--unit", choices=("article", "chunk", "window"), default="article")
+    vec.add_argument("--backend", choices=("exact", "usearch"))
+    vec.add_argument("--reuse-chunks", type=Path)
     diag = commands.add_parser("diagnose")
     diag.add_argument("--db", type=Path, required=True)
     diag.add_argument("--out", type=Path)
@@ -90,7 +96,8 @@ def main() -> None:
     if args.command == "ingest":
         result = ingest(args.articles, args.sdg, args.db, args.limit)
     elif args.command == "build-vectors":
-        result = build_vectors(args.db, args.out, args.model, args.limit)
+        result = build_vectors(args.db, args.out, args.model, args.limit, unit=args.unit,
+                               backend=args.backend, reuse_chunks=args.reuse_chunks)
     elif args.command == "label-missing":
         result = label_missing(args.db, args.articles, args.vocabulary, args.out,
                                args.limit, args.model)
